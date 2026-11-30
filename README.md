@@ -19,10 +19,10 @@ Windows 的 `checkin.exe` 提供桌面窗口和托盘, `checkin-cli.exe` 用于�
 
 | 站点 | 认证方式 | 请求行为 |
 |---|---|---|
-| anyrouter.top | Cookie + 用户 ID, 或站点用户名密码 | HTTP 登录/核验用户后 POST /api/user/sign_in, 再核对用户 |
+| anyrouter.top | Cookie + 用户 ID, 或站点用户名密码 | HTTP 登录/核验用户后 POST /api/user/checkin, 再核对用户. 奖励优先使用签到响应的 quota_awarded |
 | agentrouter.org | 仅站点用户名密码 | 每次运行使用新 HTTP 会话 POST /api/user/login?turnstile=, 核验登录响应的身份和签到状态 |
 
-Agent 每次运行都重新登录, 不复用已保存登录会话, 不发送 /api/user/sign_in, 也不通过用户信息请求推断签到. 仅当登录响应 success 严格为 true, 身份核验通过, 且 data.checked_in 严格为 true 时, 才记录签到成功 (agent_checkin_verified). checked_in 严格为 false 时记录失败 (agent_checkin_not_confirmed); 缺失或类型异常时记录结果不确定 (agent_checkin_result_unknown); 登录拒绝为 password_login_rejected. 不展示登录响应中的余额或奖励字段. 当前只通过本地模拟测试, 尚未完成真实站点验收, 签到状态也不表示奖励到账.
+Agent 每次运行都重新登录, 不复用已保存登录会话, 不单独发送签到请求, 也不通过用户信息请求推断签到. 仅当登录响应 success 严格为 true, 身份核验通过, 且 data.checked_in 严格为 true 时, 才记录签到成功 (agent_checkin_verified). checked_in 严格为 false 时记录失败 (agent_checkin_not_confirmed); 缺失或类型异常时记录结果不确定 (agent_checkin_result_unknown); 登录拒绝为 password_login_rejected. 不展示登录响应中的余额或奖励字段. 当前只通过本地模拟测试, 尚未完成真实站点验收, 签到状态也不表示奖励到账.
 
 ## 本地运行
 

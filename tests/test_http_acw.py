@@ -48,7 +48,7 @@ async def test_password_login_negotiates_acw_and_persists_cookies_for_next_execu
 		'/api/user/login',
 		'/api/user/login',
 		'/api/user/self',
-		'/api/user/sign_in',
+		'/api/user/checkin',
 		'/api/user/self',
 	]
 	assert any(event['stage'] == 'acw_verification' for event in events)

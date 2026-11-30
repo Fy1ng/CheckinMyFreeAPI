@@ -522,7 +522,7 @@ async def test_run_progress_diagnostics_and_open_details_survive_poll_and_read_f
 					'stage': 'checkin',
 					'at': '2026-10-20T00:00:01Z',
 					'method': 'POST',
-					'path': '/api/user/sign_in',
+					'path': '/api/user/checkin',
 				},
 			},
 			'accounts': [],
@@ -547,7 +547,7 @@ async def test_run_progress_diagnostics_and_open_details_survive_poll_and_read_f
 
 	async with local_ui(tmp_path, intercept) as (page, _, requests):
 		await expect(page.locator('#task-progress')).to_contain_text('已处理 0 / 2 个账号')
-		await expect(page.locator('#task-progress')).to_contain_text('首账号 / 发送签到请求 / POST / /api/user/sign_in')
+		await expect(page.locator('#task-progress')).to_contain_text('首账号 / 发送签到请求 / POST / /api/user/checkin')
 		row = page.locator('[data-run-id="37"]')
 		details = row.locator('.run-details')
 		await details.locator('summary').click()
@@ -578,7 +578,7 @@ async def test_run_progress_diagnostics_and_open_details_survive_poll_and_read_f
 				'diagnostic': {
 					'stage': 'checkin',
 					'method': 'POST',
-					'path': '/api/user/sign_in',
+					'path': '/api/user/checkin',
 					'http_status': 503,
 					'error_type': 'ReadTimeout',
 					'timeout_seconds': 30,
@@ -595,7 +595,7 @@ async def test_run_progress_diagnostics_and_open_details_survive_poll_and_read_f
 		await expect(details).to_contain_text('代码: request_result_unknown')
 		await expect(details).to_contain_text('结果核验: 网络请求失败')
 		await expect(details).to_contain_text(
-			'诊断: 发送签到请求 / POST / /api/user/sign_in / HTTP 503 / ReadTimeout / 超时设置 30 秒'
+			'诊断: 发送签到请求 / POST / /api/user/checkin / HTTP 503 / ReadTimeout / 超时设置 30 秒'
 		)
 		await expect(details.locator('.run-steps')).to_contain_text('发送签到请求: 失败')
 		assert await page.evaluate(

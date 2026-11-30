@@ -638,9 +638,7 @@ class HttpCheckinRuntime:
 		if self.config.get('monitoring', {}).get('enabled', False):
 			self._observe(before)
 		self._stage('checkin')
-		payload = await self._request(
-			client, 'POST', '/api/user/sign_in', headers={'new-api-user': user_id, 'Content-Type': 'application/json'}
-		)
+		payload = await self._request(client, 'POST', '/api/user/checkin', json={}, headers={'new-api-user': user_id})
 		already = any(marker in _message(payload) for marker in _ALREADY_MESSAGES)
 		accepted = payload.get('success') is True
 		if 'success' not in payload:
@@ -684,6 +682,13 @@ class HttpCheckinRuntime:
 			balance = _money(user.get('quota'))
 			if balance is not None:
 				details[key] = balance
+		if already:
+			return details
+		data = payload.get('data')
+		awarded = data.get('quota_awarded') if isinstance(data, dict) else None
+		if type(awarded) is int and 0 <= awarded <= 2**63 - 1:
+			details['reward'] = awarded / 500000
+			return details
 		values = [_money(user.get(key)) for user in (before, after) for key in ('quota', 'used_quota')]
 		if all(value is not None for value in values):
 			quota_before, used_before, quota_after, used_after = cast(list[float], values)

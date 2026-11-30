@@ -106,12 +106,19 @@ func TestAnyCookieIdentityAndSuccessfulSessionOnly(t *testing.T) {
 			}
 			return user(""), nil
 		}
-		return response(200, `{"success":true}`, "Set-Cookie", "refreshed=fresh; Path=/; HttpOnly; Secure"), nil
+		if req.Method != http.MethodPost || req.URL.Path != "/api/user/checkin" {
+			t.Fatalf("unexpected check-in request: %s %s", req.Method, req.URL.Path)
+		}
+		var body Document
+		if err := json.NewDecoder(req.Body).Decode(&body); err != nil || body == nil || len(body) != 0 {
+			t.Fatalf("expected an empty JSON object: %v (%v)", body, err)
+		}
+		return response(200, `{"success":true,"data":{"quota_awarded":750000,"checkin_date":"2026-11-30"}}`, "Set-Cookie", "refreshed=fresh; Path=/; HttpOnly; Secure"), nil
 	})
 	events := []Document{}
 	result := r.Execute(context.Background(), testAccount(), func(d Document) { events = append(events, d) })
 	assertReason(t, result, "success", "checkin_verified")
-	if result["success"] != true || len(*requests) != 3 || s.saves != 1 || result["reward"] != float64(1) {
+	if result["success"] != true || len(*requests) != 3 || s.saves != 1 || result["reward"] != float64(1.5) {
 		t.Fatalf("unexpected execution %#v", result)
 	}
 	stages := []string{}
@@ -189,7 +196,7 @@ func TestIdentityRequiresStrictIntegerOrString(t *testing.T) {
 }
 
 func TestAnyAlreadyAndLegacySuccess(t *testing.T) {
-	for _, payload := range []string{`{"success":false,"message":"已经签到"}`, `{"ret":1}`, `{"code":0}`, `{"success":true}`} {
+	for _, payload := range []string{`{"success":false,"message":"已经签到"}`, `{"success":false,"message":"Already checked in today"}`, `{"ret":1}`, `{"code":0}`, `{"success":true}`} {
 		t.Run(payload, func(t *testing.T) {
 			r, _, _ := testRuntime(func(req *http.Request) (*http.Response, error) {
 				if req.Method == "GET" {
@@ -200,6 +207,12 @@ func TestAnyAlreadyAndLegacySuccess(t *testing.T) {
 			result := runTest(r, testAccount())
 			if result["success"] != true {
 				t.Fatalf("%#v", result)
+			}
+			if strings.Contains(payload, `"success":false`) {
+				assertReason(t, result, "already_checked_in", "already_checked_in")
+				if _, ok := result["reward"]; ok {
+					t.Fatal("already checked in reported a new reward")
+				}
 			}
 		})
 	}
@@ -316,7 +329,7 @@ func TestNetworkErrorsAndChallengeClassification(t *testing.T) {
 		name                                 string
 		status                               int
 		body, header, value, outcome, reason string
-	}{{"429", 429, `{}`, "Retry-After", "60", "rate_limited", "rate_limited"}, {"redirect", 302, `{}`, "Location", "https://unrelated.test", "blocked", "response_redirected"}, {"server", 503, `{}`, "", "", "uncertain", "request_result_unknown"}, {"cloudflare", 200, `<html>cloudflare</html>`, "Content-Type", "text/html", "blocked", "interactive_verification_required"}, {"header", 200, `{}`, "cf-mitigated", "challenge", "blocked", "interactive_verification_required"}, {"html", 200, `<html>Login</html>`, "Content-Type", "text/html", "blocked", "html_response_received"}, {"badjson", 200, `no`, "", "", "uncertain", "invalid_json_response"}, {"array", 200, `[]`, "", "", "uncertain", "invalid_json_response"}, {"trailing", 200, `{} {}`, "", "", "uncertain", "invalid_json_response"}, {"401", 401, `oops`, "", "", "needs_credentials", "credentials_rejected"}, {"403", 403, `oops`, "", "", "blocked", "access_blocked"}, {"auth", 200, `{"message":"invalid token"}`, "", "", "needs_credentials", "credentials_rejected"}, {"timeout", 0, "", "", "", "uncertain", "request_result_unknown"}}
+	}{{"429", 429, `{}`, "Retry-After", "60", "rate_limited", "rate_limited"}, {"redirect", 302, `{}`, "Location", "https://unrelated.test", "blocked", "response_redirected"}, {"server", 503, `{}`, "", "", "uncertain", "request_result_unknown"}, {"cloudflare", 200, `<html>cloudflare</html>`, "Content-Type", "text/html", "blocked", "interactive_verification_required"}, {"header", 200, `{}`, "cf-mitigated", "challenge", "blocked", "interactive_verification_required"}, {"turnstile", 200, `{"success":false,"message":"Turnstile token is empty"}`, "", "", "blocked", "interactive_verification_required"}, {"html", 200, `<html>Login</html>`, "Content-Type", "text/html", "blocked", "html_response_received"}, {"badjson", 200, `no`, "", "", "uncertain", "invalid_json_response"}, {"array", 200, `[]`, "", "", "uncertain", "invalid_json_response"}, {"trailing", 200, `{} {}`, "", "", "uncertain", "invalid_json_response"}, {"401", 401, `oops`, "", "", "needs_credentials", "credentials_rejected"}, {"403", 403, `oops`, "", "", "blocked", "access_blocked"}, {"auth", 200, `{"message":"invalid token"}`, "", "", "needs_credentials", "credentials_rejected"}, {"timeout", 0, "", "", "", "uncertain", "request_result_unknown"}}
 	for _, scenario := range scenarios {
 		t.Run(scenario.name, func(t *testing.T) {
 			r, s, requests := testRuntime(func(req *http.Request) (*http.Response, error) {

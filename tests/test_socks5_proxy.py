@@ -118,7 +118,7 @@ class _LoopbackNetwork:
 					'success': True,
 					'data': {'id': 42, 'username': 'alice', 'quota': quota, 'used_quota': 100000},
 				}
-			elif path == '/api/user/sign_in' and method == 'POST':
+			elif path == '/api/user/checkin' and method == 'POST':
 				payload = {'success': True}
 			elif path == '/api/user/login?turnstile=' and method == 'POST':
 				assert json.loads(body) == {'username': 'alice', 'password': SITE_PASSWORD}
@@ -335,7 +335,7 @@ async def test_authenticated_socks5_routes_runtime_requests_with_proxy_dns_and_v
 			assert result['reason'] == 'checkin_verified' and result['reward'] == 1
 			assert [(request['method'], request['path']) for request in network.site_requests] == [
 				('GET', '/api/user/self'),
-				('POST', '/api/user/sign_in'),
+				('POST', '/api/user/checkin'),
 				('GET', '/api/user/self'),
 			]
 			assert all(request['headers']['cookie'] == f'session={SITE_COOKIE}' for request in network.site_requests)

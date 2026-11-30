@@ -878,7 +878,7 @@ func (r *Runtime) any(ctx context.Context, c *accountClient, account Document) (
 		r.observe(before)
 	}
 	r.stage("checkin")
-	payload, err := r.request(ctx, c, "POST", "/api/user/sign_in", nil, userID)
+	payload, err := r.request(ctx, c, "POST", "/api/user/checkin", Document{}, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -924,6 +924,13 @@ func (r *Runtime) any(ctx context.Context, c *accountClient, account Document) (
 	}
 	if oka {
 		details["balance_after"] = qa / 500000
+	}
+	if already {
+		return details, nil
+	}
+	if awarded, ok := strictInteger(object(payload["data"])["quota_awarded"]); ok && awarded >= 0 {
+		details["reward"] = float64(awarded) / 500000
+		return details, nil
 	}
 	ub, okub := number(before["used_quota"])
 	ua, okua := number(after["used_quota"])

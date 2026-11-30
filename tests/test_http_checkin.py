@@ -117,8 +117,12 @@ async def test_any_cookie_checkin_verifies_identity_and_persists_only_successful
 		if request.method == 'GET':
 			probes += 1
 			return user(quota=500000 if probes == 1 else 1000000, used_quota=100000)
+		assert request.method == 'POST' and request.url.path == '/api/user/checkin'
+		assert json.loads(request.content) == {}
 		return httpx.Response(
-			200, json={'success': True}, headers={'Set-Cookie': 'refreshed=safe; Path=/; HttpOnly; Secure'}
+			200,
+			json={'success': True, 'data': {'quota_awarded': 750000, 'checkin_date': '2026-11-30'}},
+			headers={'Set-Cookie': 'refreshed=safe; Path=/; HttpOnly; Secure'},
 		)
 
 	runner, store, requests, options, clients = runtime(handler)
@@ -149,10 +153,10 @@ async def test_any_cookie_checkin_verifies_identity_and_persists_only_successful
 		'reason': 'checkin_verified',
 		'balance_before': 1,
 		'balance_after': 2,
-		'reward': 1,
+		'reward': 1.5,
 	}
 	assert [request.method for request in requests] == ['GET', 'POST', 'GET']
-	assert [request.url.path for request in requests] == ['/api/user/self', '/api/user/sign_in', '/api/user/self']
+	assert [request.url.path for request in requests] == ['/api/user/self', '/api/user/checkin', '/api/user/self']
 	assert len(store.writes) == 1
 	assert store.writes[0][2]['api_user'] == '42'
 	assert {cookie['name'] for cookie in store.writes[0][2]['cookies']} == {'session', 'refreshed'}
@@ -436,7 +440,7 @@ async def test_rate_limit_accepts_http_date():
 	assert 118 <= result['retry_after_seconds'] <= 120
 
 
-@pytest.mark.parametrize('path', ['/api/user/sign_in', '/api/user/login'])
+@pytest.mark.parametrize('path', ['/api/user/checkin', '/api/user/login'])
 @pytest.mark.parametrize('failure', ['timeout', 'network', 'server', 'malformed'])
 async def test_mutation_unknown_result_is_never_repeated(path, failure):
 	def handler(request):
@@ -451,7 +455,7 @@ async def test_mutation_unknown_result_is_never_repeated(path, failure):
 		return httpx.Response(200, text='private-password')
 
 	runner, store, requests, _, clients = runtime(handler)
-	result = await runner.execute(account() if path.endswith('sign_in') else password())
+	result = await runner.execute(account() if path == '/api/user/checkin' else password())
 	assert result['outcome'] == 'uncertain' and result['success'] is False
 	assert [request.url.path for request in requests].count(path) == 1
 	assert not store.writes
@@ -581,12 +585,26 @@ async def test_explicit_supported_any_checkin_success_formats(payload):
 	assert result['success'] is True and len(store.writes) == 1
 
 
-async def test_already_checked_in_is_verified_before_saving():
-	steps = iter([user(), httpx.Response(200, json={'success': False, 'message': '已经签到'}), user()])
+@pytest.mark.parametrize('message', ['已经签到', 'Already checked in today'])
+async def test_already_checked_in_is_verified_before_saving(message):
+	steps = iter([user(), httpx.Response(200, json={'success': False, 'message': message}), user(quota=1000000)])
 	runner, store, requests, _, _ = runtime(lambda request: next(steps))
 	result = await runner.execute(account())
 	assert result['outcome'] == 'already_checked_in' and result['success'] is True
+	assert 'reward' not in result
 	assert len(requests) == 3 and len(store.writes) == 1
+
+
+async def test_newapi_checkin_requires_manual_verification_when_turnstile_is_enabled():
+	steps = iter([user(), httpx.Response(200, json={'success': False, 'message': 'Turnstile token is empty'})])
+	runner, store, requests, _, _ = runtime(lambda request: next(steps))
+	result = await runner.execute(account())
+	assert result['outcome'] == 'blocked' and result['reason'] == 'interactive_verification_required'
+	assert [(request.method, request.url.path) for request in requests] == [
+		('GET', '/api/user/self'),
+		('POST', '/api/user/checkin'),
+	]
+	assert not store.writes
 
 
 @pytest.mark.parametrize(

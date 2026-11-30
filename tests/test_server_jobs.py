@@ -164,7 +164,7 @@ async def test_running_progress_survives_refresh_and_invalid_event(configured_st
 			'progress': {
 				'total': 1,
 				'completed': 0,
-				'active_account': {'id': 'first', 'stage': 'checkin', 'method': 'POST', 'path': '/api/user/sign_in'},
+				'active_account': {'id': 'first', 'stage': 'checkin', 'method': 'POST', 'path': '/api/user/checkin'},
 			},
 		}
 		event_file.write_text(json.dumps({'state': 'running', 'active_account': 'first', 'summary': summary}))
