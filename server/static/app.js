@@ -378,10 +378,13 @@
       agent_checkin_verified: '登录响应已确认签到, 身份核验通过',
       agent_checkin_not_confirmed: '登录响应未确认签到, 请到站点核对后再决定是否重试',
       agent_checkin_result_unknown: '登录响应缺少有效的签到状态, 请先到站点核对结果',
+      login_verification_required: '站点要求额外登录验证, 请在官网完成登录后更新会话凭据',
+      invalid_login_session: '站点返回的访问令牌或会话信息无效, 请重新登录',
+      checkin_status_unavailable: '无法确认站点签到状态, 本次未发送签到请求',
       login_identity_unverified: '登录接口未返回可核验的用户 ID, 请补充用户 ID 后重试',
       checkin_rejected: '站点拒绝签到请求, 请核对站点状态',
       checkin_verification_failed: '签到请求后未能核验账号结果, 请先到站点核对后再决定是否重试',
-      session_save_failed: '操作已执行但加密会话保存失败, 请先核对站点记录',
+      session_save_failed: '加密会话保存失败, 请检查存储状态并核对站点记录',
       already_checked_in: '站点返回今日已签到', checkin_verified: '签到接口已接受, 后续用户信息已核验',
       startup_already_checked_in: '当天已有核验成功记录, 本次启动跳过签到',
       startup_network_unavailable: '启动时网络尚未就绪, 有限等待后仍无法连接, 本次未发送签到请求',
@@ -437,7 +440,7 @@
   }
 
   function stageLabel(stage) {
-    return ({ prepare: '准备账号', load_session: '读取会话', password_login: '账号密码登录', acw_verification: '处理 acw 访问验证', verify_identity: '核验账号', checkin: '发送签到请求', verify_result: '核验签到结果', read_balance: '查询余额', balance: '查询余额', save_balance: '保存余额', save_session: '保存会话', finished: '账号处理结束', notify: '发送通知' })[stage] || stage || '等待执行';
+    return ({ prepare: '准备账号', load_session: '读取会话', refresh_session: '刷新登录会话', password_login: '账号密码登录', acw_verification: '处理 acw 访问验证', verify_identity: '核验账号', read_checkin_status: '查询签到状态', checkin: '发送签到请求', verify_result: '核验签到结果', read_balance: '查询余额', balance: '查询余额', save_balance: '保存余额', save_session: '保存会话', finished: '账号处理结束', notify: '发送通知' })[stage] || stage || '等待执行';
   }
 
   function requestDetail(item) {

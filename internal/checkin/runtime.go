@@ -306,11 +306,13 @@ func (r *Runtime) execute(ctx context.Context, account Document, onProgress func
 }
 
 type accountClient struct {
-	client   *http.Client
-	jar      *trackedJar
-	origin   *url.URL
-	timeout  float64
-	provider string
+	client        *http.Client
+	jar           *trackedJar
+	origin        *url.URL
+	timeout       float64
+	provider      string
+	bearer        string
+	authSessionID string
 }
 
 func (r *Runtime) client(account Document) (*accountClient, error) {
@@ -498,7 +500,16 @@ func (r *Runtime) requestOnce(ctx context.Context, c *accountClient, method, pat
 	if path == "/api/user/login" {
 		req.Header.Set("X-Requested-With", "XMLHttpRequest")
 	}
-	if userID != "" {
+	if c.provider == "anyrouter" && method == http.MethodPost && path == anyRefreshPath {
+		req.Header.Set("Origin", c.origin.String())
+		if c.authSessionID != "" {
+			req.Header.Set("X-Auth-Session", c.authSessionID)
+		}
+	}
+	if c.provider == "anyrouter" && c.bearer != "" &&
+		(method == http.MethodGet && path == anySelfPath || path == anyCheckinPath && (method == http.MethodGet || method == http.MethodPost)) {
+		req.Header.Set("Authorization", "Bearer "+c.bearer)
+	} else if userID != "" {
 		req.Header.Set("new-api-user", userID)
 	}
 	response, err := c.client.Do(req)
@@ -670,7 +681,11 @@ func (r *Runtime) save(c *accountClient, account Document, userID string) error 
 	if r.Sessions == nil {
 		return fail("failed", "session_save_failed")
 	}
-	err := r.Sessions.SaveSession(text(account["id"]), AccountBinding(account, r.Config), Document{"api_user": userID, "cookies": c.jar.saved(c.origin.Hostname())})
+	state := Document{"api_user": userID, "cookies": c.jar.saved(c.origin.Hostname())}
+	if c.authSessionID != "" {
+		state["auth_session_id"] = c.authSessionID
+	}
+	err := r.Sessions.SaveSession(text(account["id"]), AccountBinding(account, r.Config), state)
 	if err != nil {
 		return fail("failed", "session_save_failed")
 	}
@@ -681,6 +696,14 @@ func (r *Runtime) observe(user Document) {
 }
 
 func (r *Runtime) balance(ctx context.Context, c *accountClient, account Document) (Document, error) {
+	if c.provider == "anyrouter" {
+		user, err := r.anyAuthenticatedUser(ctx, c, account, true)
+		if err != nil {
+			return nil, err
+		}
+		r.observe(user)
+		return Document{"outcome": "success", "reason": "balance_refreshed"}, nil
+	}
 	r.stage("load_session")
 	state, err := r.load(account)
 	if err != nil {
@@ -699,10 +722,6 @@ func (r *Runtime) balance(ctx context.Context, c *accountClient, account Documen
 			return nil, err
 		}
 		userID = savedID
-	} else if account["provider"] == "anyrouter" && account["auth_type"] == "cookie" {
-		if err = c.cookies(account["cookies"], false); err != nil {
-			return nil, err
-		}
 	} else {
 		return nil, fail("needs_credentials", "balance_session_required")
 	}
@@ -791,94 +810,32 @@ func (r *Runtime) agent(ctx context.Context, c *accountClient, account Document)
 }
 
 func (r *Runtime) any(ctx context.Context, c *accountClient, account Document) (Document, error) {
-	r.stage("load_session")
-	state, err := r.load(account)
+	before, err := r.anyAuthenticatedUser(ctx, c, account, false)
 	if err != nil {
 		return nil, err
 	}
-	userID := uid(account["api_user"])
-	savedID := ""
-	if state != nil {
-		savedID = uid(state["api_user"])
-		if savedID == "" {
-			return nil, fail("failed", "invalid_saved_session")
-		}
-	}
-	if savedID != "" && userID != "" && savedID != userID {
-		return nil, fail("needs_credentials", "account_identity_mismatch")
-	}
-	if userID == "" {
-		userID = savedID
-	}
-	if account["auth_type"] == "cookie" && userID == "" {
-		return nil, fail("needs_credentials", "cookie_user_id_required")
-	}
-	if state != nil {
-		if err = c.cookies(state["cookies"], true); err != nil {
-			return nil, err
-		}
-	} else if account["auth_type"] == "cookie" {
-		if err = c.cookies(account["cookies"], false); err != nil {
-			return nil, err
-		}
-	}
-	var before Document
-	if state != nil || account["auth_type"] == "cookie" {
-		r.stage("verify_identity")
-		var p Document
-		p, err = r.request(ctx, c, "GET", "/api/user/self", nil, userID)
-		if err == nil {
-			before, err = verify(p, account, savedID)
-		}
-		if err != nil {
-			r.update(Document{"state": "failed"})
-			var f *failure
-			if !errors.As(err, &f) || account["auth_type"] != "password" || f.reason != "credentials_rejected" {
-				return nil, err
-			}
-		}
-	}
-	if before == nil {
-		username, password := text(account["username"]), text(account["password"])
-		if username == "" || password == "" {
-			return nil, fail("needs_credentials", "username_and_password_required")
-		}
-		c.jar = newTrackedJar()
-		c.client.Jar = c.jar
-		r.stage("password_login")
-		login, err := r.request(ctx, c, "POST", "/api/user/login", Document{"username": username, "password": password}, "")
-		if err != nil {
-			return nil, err
-		}
-		if login["success"] != true {
-			return nil, fail("needs_credentials", "password_login_rejected")
-		}
-		loginID := uid(object(login["data"])["id"])
-		if loginID != "" && (savedID != "" && loginID != savedID || userID != "" && loginID != userID) {
-			return nil, fail("needs_credentials", "account_identity_mismatch")
-		}
-		if userID == "" {
-			userID = loginID
-		}
-		if userID == "" {
-			return nil, fail("needs_credentials", "login_identity_unverified")
-		}
-		r.stage("verify_identity")
-		p, err := r.request(ctx, c, "GET", "/api/user/self", nil, userID)
-		if err != nil {
-			return nil, err
-		}
-		before, err = verify(p, account, userID)
-		if err != nil {
-			return nil, err
-		}
-	}
-	userID = uid(before["id"])
+	userID := uid(before["id"])
 	if boolean(object(r.Config["monitoring"])["enabled"]) {
 		r.observe(before)
 	}
+	var checkinBody Document
+	if c.bearer != "" {
+		checked, err := r.anyCheckinStatus(ctx, c)
+		if err != nil {
+			return nil, err
+		}
+		if checked {
+			result := Document{"outcome": "already_checked_in", "reason": "already_checked_in"}
+			if quota, ok := number(before["quota"]); ok {
+				result["balance_before"], result["balance_after"] = quota/500000, quota/500000
+			}
+			return result, nil
+		}
+	} else {
+		checkinBody = Document{}
+	}
 	r.stage("checkin")
-	payload, err := r.request(ctx, c, "POST", "/api/user/checkin", Document{}, userID)
+	payload, err := r.request(ctx, c, http.MethodPost, anyCheckinPath, checkinBody, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -893,7 +850,7 @@ func (r *Runtime) any(ctx context.Context, c *accountClient, account Document) (
 		return nil, fail("failed", "checkin_rejected")
 	}
 	r.stage("verify_result")
-	afterPayload, err := r.request(ctx, c, "GET", "/api/user/self", nil, userID)
+	afterPayload, err := r.request(ctx, c, http.MethodGet, anySelfPath, nil, userID)
 	var after Document
 	if err == nil {
 		after, err = verify(afterPayload, account, userID)
@@ -909,9 +866,11 @@ func (r *Runtime) any(ctx context.Context, c *accountClient, account Document) (
 	if boolean(object(r.Config["monitoring"])["enabled"]) {
 		r.observe(after)
 	}
-	r.stage("save_session")
-	if err = r.save(c, account, userID); err != nil {
-		return nil, fail("uncertain", "session_save_failed")
+	if c.bearer == "" {
+		r.stage("save_session")
+		if err = r.save(c, account, userID); err != nil {
+			return nil, fail("uncertain", "session_save_failed")
+		}
 	}
 	details := Document{"outcome": "success", "reason": "checkin_verified"}
 	if already {
@@ -1076,6 +1035,9 @@ func (c *accountClient) cookies(value any, saved bool) error {
 		}
 		if !cookieName.MatchString(name) || strings.ContainsAny(value, "\r\n;") || (domain != c.origin.Hostname() && domain != "."+c.origin.Hostname()) || !strings.HasPrefix(path, "/") {
 			return fail("needs_credentials", "invalid_cookie_configuration")
+		}
+		if c.provider == "anyrouter" && name == anyRefreshCookie {
+			path = anyCookiePath
 		}
 		cookie := &http.Cookie{Name: name, Value: value, Domain: domain, Path: path, Secure: true}
 		// Go drops non-ASCII/control cookie values. Reject instead of silently

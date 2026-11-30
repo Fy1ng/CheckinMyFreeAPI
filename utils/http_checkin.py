@@ -27,6 +27,13 @@ _ACW_MAX_REQUESTS = 3
 _ACW_USER_AGENT = (
 	'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36'
 )
+_ANY_REFRESH = '/api/user/auth/refresh'
+_ANY_REFRESH_COOKIE = 'new_api_refresh'
+_ANY_COOKIE_PATH = '/api/user/auth'
+_SELF = '/api/user/self'
+_CHECKIN = '/api/user/checkin'
+_BEARER_TOKEN = re.compile(r'[A-Za-z0-9._~+/-]+=*')
+_SESSION_ID = re.compile(r'[A-Za-z0-9_-]{1,128}')
 _COOKIE_NAME = re.compile(r"^[!#$%&'*+.^_`|~0-9a-zA-Z-]+$")
 _AUTH_MESSAGES = (
 	'not logged in',
@@ -146,7 +153,7 @@ class HttpCheckinRuntime:
 		self.client_factory = client_factory
 
 	async def balance(self, account: dict, *, on_progress: Callable[[dict], None] | None = None) -> dict:
-		"""Read an existing authenticated session; this path never logs in or signs in."""
+		"""Read the balance using the saved session, refreshing authentication as needed."""
 		return await self.execute(account, on_progress=on_progress, read_only=True)
 
 	async def execute(
@@ -470,21 +477,26 @@ class HttpCheckinRuntime:
 			| {'observed_at': datetime.now(timezone.utc).timestamp()}
 		)
 
-	def _save_session(self, client: httpx.AsyncClient, account: dict, user_id: str) -> None:
+	def _save_session(self, client: httpx.AsyncClient, account: dict, user_id: str, session_id: str = '') -> None:
 		host = urlsplit(str(client.base_url)).hostname or ''
 		cookies = [
 			{'name': item.name, 'value': item.value, 'domain': item.domain, 'path': item.path, 'expires': item.expires}
 			for item in client.cookies.jar
 			if item.domain in {host, '.' + host}
 		]
+		state: dict[str, Any] = {'api_user': user_id, 'cookies': cookies}
+		if session_id:
+			state['auth_session_id'] = session_id
 		try:
-			self.sessions.save(
-				str(account['id']), account_binding(account, self.config), {'api_user': user_id, 'cookies': cookies}
-			)
+			self.sessions.save(str(account['id']), account_binding(account, self.config), state)
 		except Exception:
 			raise _Failure('failed', 'session_save_failed') from None
 
 	async def _balance(self, client: httpx.AsyncClient, account: dict, origin: str) -> dict:
+		if account['provider'] == 'anyrouter':
+			user, _ = await self._any_authenticate(client, account, origin, read_only=True)
+			self._observe(user)
+			return {'outcome': 'success', 'reason': 'balance_refreshed'}
 		self._stage('load_session')
 		state = self._load(account, account_binding(account, self.config))
 		host = urlsplit(origin).hostname or ''
@@ -497,8 +509,6 @@ class HttpCheckinRuntime:
 				raise _Failure('needs_credentials', 'account_identity_mismatch')
 			self._cookies(client, state.get('cookies'), host, saved=True)
 			user_id = saved_id
-		elif account['provider'] == 'anyrouter' and account['auth_type'] == 'cookie':
-			self._cookies(client, account.get('cookies'), host)
 		else:
 			raise _Failure('needs_credentials', 'balance_session_required')
 		if not user_id:
@@ -550,6 +560,8 @@ class HttpCheckinRuntime:
 				or not path.startswith('/')
 			):
 				raise _Failure('needs_credentials', 'invalid_cookie_configuration')
+			if host == 'anyrouter.top' and name == _ANY_REFRESH_COOKIE:
+				path = _ANY_COOKIE_PATH
 			expires = item.get('expires')
 			if expires is not None and (isinstance(expires, bool) or not isinstance(expires, int)):
 				raise _Failure('failed', 'invalid_saved_session')
@@ -575,70 +587,164 @@ class HttpCheckinRuntime:
 				)
 			)
 
-	async def _any(self, client: httpx.AsyncClient, account: dict, origin: str) -> dict:
+	@staticmethod
+	def _any_has_refresh(client: httpx.AsyncClient) -> bool:
+		cookie_header = client.build_request('POST', _ANY_REFRESH).headers.get('cookie', '')
+		return any(
+			name.strip() == _ANY_REFRESH_COOKIE and value
+			for name, _, value in (part.partition('=') for part in cookie_header.split(';'))
+		)
+
+	@staticmethod
+	def _any_auth_headers(user_id: str, token: str) -> dict[str, str]:
+		return {'Authorization': f'Bearer {token}'} if token else {'new-api-user': user_id}
+
+	@staticmethod
+	def _any_bearer(data: dict, expected_id: str | None, expected_session: str = '') -> tuple[str, str, str]:
+		token = data.get('access_token')
+		token_type = data.get('token_type')
+		user, session = data.get('user'), data.get('session')
+		user_id = _uid(user.get('id')) if isinstance(user, dict) else None
+		sid = session.get('sid') if isinstance(session, dict) else None
+		if (
+			not isinstance(token, str)
+			or not 0 < len(token) <= 8192
+			or not _BEARER_TOKEN.fullmatch(token)
+			or not isinstance(token_type, str)
+			or token_type.lower() != 'bearer'
+			or not user_id
+			or not isinstance(sid, str)
+			or not _SESSION_ID.fullmatch(sid)
+		):
+			raise _Failure('needs_credentials', 'invalid_login_session')
+		if (expected_id and user_id != expected_id) or (expected_session and sid != expected_session):
+			raise _Failure('needs_credentials', 'account_identity_mismatch')
+		return user_id, token, sid
+
+	async def _any_authenticate(
+		self, client: httpx.AsyncClient, account: dict, origin: str, *, read_only: bool = False
+	) -> tuple[dict, str]:
 		self._stage('load_session')
-		binding = account_binding(account, self.config)
-		state = self._load(account, binding)
+		state = self._load(account, account_binding(account, self.config))
 		host = urlsplit(origin).hostname or ''
 		user_id = _uid(account.get('api_user'))
-		saved_id = _uid(state.get('api_user')) if state else None
-		if state and not saved_id:
+		saved_id = _uid(state.get('api_user')) if state is not None else None
+		if state is not None and not saved_id:
 			raise _Failure('failed', 'invalid_saved_session')
 		if saved_id and user_id and saved_id != user_id:
 			raise _Failure('needs_credentials', 'account_identity_mismatch')
 		user_id = user_id or saved_id
-		if account['auth_type'] == 'cookie' and not user_id:
+		using_cookie = account['auth_type'] == 'cookie'
+		if using_cookie and not user_id:
 			raise _Failure('needs_credentials', 'cookie_user_id_required')
-		if state:
+		if state is not None:
 			self._cookies(client, state.get('cookies'), host, saved=True)
-		elif account['auth_type'] == 'cookie':
+		elif using_cookie:
 			self._cookies(client, account.get('cookies'), host)
-		before = None
-		if state or account['auth_type'] == 'cookie':
-			self._stage('verify_identity')
+		elif read_only:
+			raise _Failure('needs_credentials', 'balance_session_required')
+
+		verify_stage = 'read_balance' if read_only else 'verify_identity'
+		token, sid = '', ''
+		if state is not None or using_cookie:
 			try:
-				before = self._verify(
-					await self._request(client, 'GET', '/api/user/self', headers={'new-api-user': user_id}),
+				if self._any_has_refresh(client):
+					saved_sid = state.get('auth_session_id', '') if state is not None else ''
+					if not isinstance(saved_sid, str) or (saved_sid and not _SESSION_ID.fullmatch(saved_sid)):
+						raise _Failure('failed', 'invalid_saved_session')
+					headers = {'Origin': origin}
+					if saved_sid:
+						headers['X-Auth-Session'] = saved_sid
+					self._stage('refresh_session')
+					refresh = await self._request(client, 'POST', _ANY_REFRESH, headers=headers)
+					data = refresh.get('data')
+					if refresh.get('success') is not True or not isinstance(data, dict):
+						raise _Failure('needs_credentials', 'invalid_login_session')
+					user_id, token, sid = self._any_bearer(data, user_id, saved_sid)
+					# The successful refresh invalidated the old cookie. Bind the new one
+					# to the authenticated user before making another network request.
+					self._verify({'success': True, 'data': data['user']}, account, user_id)
+					if self._any_has_refresh(client):
+						self._stage('save_session')
+						self._save_session(client, account, user_id, sid)
+				elif read_only and not client.build_request('GET', _SELF).headers.get('cookie'):
+					raise _Failure('needs_credentials', 'balance_session_required')
+				self._stage(verify_stage)
+				user = self._verify(
+					await self._request(
+						client, 'GET', _SELF, headers=self._any_auth_headers(cast(str, user_id), token)
+					),
 					account,
-					saved_id,
+					user_id,
 				)
 			except _Failure as exc:
 				self._update(state='failed')
-				if account['auth_type'] != 'password' or exc.reason != 'credentials_rejected':
+				if read_only or using_cookie or token or exc.reason != 'credentials_rejected':
 					raise
-		if before is None:
-			username, password = account.get('username'), account.get('password')
-			if not isinstance(username, str) or not username or not isinstance(password, str) or not password:
-				raise _Failure('needs_credentials', 'username_and_password_required')
-			client.cookies.clear()
-			self._stage('password_login')
-			login = await self._request(
-				client,
-				'POST',
-				'/api/user/login',
-				json={'username': username, 'password': password},
-				headers={'X-Requested-With': 'XMLHttpRequest'},
-			)
-			if login.get('success') is not True:
-				raise _Failure('needs_credentials', 'password_login_rejected')
-			login_data = login.get('data')
-			login_id = _uid(login_data.get('id')) if isinstance(login_data, dict) else None
-			if login_id and ((saved_id and login_id != saved_id) or (user_id and login_id != user_id)):
+			else:
+				return user, token
+
+		username, password = account.get('username'), account.get('password')
+		if not isinstance(username, str) or not username or not isinstance(password, str) or not password:
+			raise _Failure('needs_credentials', 'username_and_password_required')
+		client.cookies.clear()
+		self._stage('password_login')
+		login = await self._request(
+			client,
+			'POST',
+			'/api/user/login',
+			json={'username': username, 'password': password},
+			headers={'X-Requested-With': 'XMLHttpRequest'},
+		)
+		if login.get('success') is not True:
+			raise _Failure('needs_credentials', 'password_login_rejected')
+		login_data = login.get('data')
+		login_data = login_data if isinstance(login_data, dict) else {}
+		if login_data.get('flow_token') or login_data.get('requires_2fa') is True:
+			raise _Failure('needs_credentials', 'login_verification_required')
+		if any(field in login_data for field in ('access_token', 'token_type', 'access_expires_at', 'session')):
+			user_id, token, sid = self._any_bearer(login_data, user_id)
+		else:
+			login_id = _uid(login_data.get('id'))
+			if login_id and user_id and login_id != user_id:
 				raise _Failure('needs_credentials', 'account_identity_mismatch')
 			user_id = user_id or login_id
-			if not user_id:
-				raise _Failure('needs_credentials', 'login_identity_unverified')
-			self._stage('verify_identity')
-			before = self._verify(
-				await self._request(client, 'GET', '/api/user/self', headers={'new-api-user': user_id}),
-				account,
-				user_id,
-			)
+		if not user_id:
+			raise _Failure('needs_credentials', 'login_identity_unverified')
+		self._stage(verify_stage)
+		user = self._verify(
+			await self._request(client, 'GET', _SELF, headers=self._any_auth_headers(user_id, token)), account, user_id
+		)
+		if token and self._any_has_refresh(client):
+			self._stage('save_session')
+			self._save_session(client, account, user_id, sid)
+		return user, token
+
+	async def _any_checkin_status(self, client: httpx.AsyncClient, headers: dict[str, str]) -> bool:
+		self._stage('read_checkin_status')
+		payload = await self._request(client, 'GET', _CHECKIN, headers=headers)
+		data = payload.get('data')
+		stats = data.get('stats') if isinstance(data, dict) and data.get('enabled') is True else None
+		checked = stats.get('checked_in_today') if isinstance(stats, dict) else None
+		if payload.get('success') is not True or type(checked) is not bool:
+			raise _Failure('failed', 'checkin_status_unavailable')
+		return checked
+
+	async def _any(self, client: httpx.AsyncClient, account: dict, origin: str) -> dict:
+		before, token = await self._any_authenticate(client, account, origin)
 		user_id = cast(str, _uid(before['id']))
+		headers = self._any_auth_headers(user_id, token)
 		if self.config.get('monitoring', {}).get('enabled', False):
 			self._observe(before)
+		if token and await self._any_checkin_status(client, headers):
+			details: dict[str, Any] = {'outcome': 'already_checked_in', 'reason': 'already_checked_in'}
+			if (balance := _money(before.get('quota'))) is not None:
+				details.update(balance_before=balance, balance_after=balance)
+			return details
 		self._stage('checkin')
-		payload = await self._request(client, 'POST', '/api/user/checkin', json={}, headers={'new-api-user': user_id})
+		# The current frontend submits no body. Keep the legacy JSON request for older sessions.
+		options: dict[str, Any] = {} if token else {'json': {}}
+		payload = await self._request(client, 'POST', _CHECKIN, headers=headers, **options)
 		already = any(marker in _message(payload) for marker in _ALREADY_MESSAGES)
 		accepted = payload.get('success') is True
 		if 'success' not in payload:
@@ -650,7 +756,7 @@ class HttpCheckinRuntime:
 		self._stage('verify_result')
 		try:
 			after = self._verify(
-				await self._request(client, 'GET', '/api/user/self', headers={'new-api-user': user_id}),
+				await self._request(client, 'GET', _SELF, headers=headers),
 				account,
 				user_id,
 			)
@@ -658,23 +764,13 @@ class HttpCheckinRuntime:
 			raise _Failure('uncertain', 'checkin_verification_failed', verification_reason=exc.reason) from None
 		if self.config.get('monitoring', {}).get('enabled', False):
 			self._observe(after)
-		cookies = [
-			{
-				'name': cookie.name,
-				'value': cookie.value,
-				'domain': cookie.domain,
-				'path': cookie.path,
-				'expires': cookie.expires,
-			}
-			for cookie in client.cookies.jar
-			if cookie.domain in {host, '.' + host}
-		]
-		self._stage('save_session')
-		try:
-			self.sessions.save(str(account['id']), binding, {'api_user': user_id, 'cookies': cookies})
-		except Exception:
-			raise _Failure('uncertain', 'session_save_failed') from None
-		details: dict[str, Any] = {
+		if not token:
+			self._stage('save_session')
+			try:
+				self._save_session(client, account, user_id)
+			except _Failure as exc:
+				raise _Failure('uncertain', exc.reason) from None
+		details = {
 			'outcome': 'already_checked_in' if already else 'success',
 			'reason': 'already_checked_in' if already else 'checkin_verified',
 		}

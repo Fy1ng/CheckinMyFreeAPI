@@ -798,3 +798,171 @@ async def test_missing_quota_does_not_invent_zero_balance_or_reward():
 	result = await runner.execute(account())
 	assert result['success'] is True
 	assert 'balance_before' not in result and 'balance_after' not in result and 'reward' not in result
+
+
+def bearer_session(*, token='fixture.access.token', user_id=42, sid='fixture-session', refresh=None):
+	headers = {}
+	if refresh:
+		headers['Set-Cookie'] = f'new_api_refresh={refresh}; Path=/api/user/auth; HttpOnly; Secure'
+	return httpx.Response(
+		200,
+		json={
+			'success': True,
+			'data': {
+				'access_token': token,
+				'token_type': 'Bearer',
+				'user': {'id': user_id, 'username': 'alice'},
+				'session': {'sid': sid},
+			},
+		},
+		headers=headers,
+	)
+
+
+def checkin_status(checked):
+	return httpx.Response(
+		200, json={'success': True, 'data': {'enabled': True, 'stats': {'checked_in_today': checked}}}
+	)
+
+
+async def test_any_bearer_login_signs_in_once_and_refreshes_for_balance():
+	store = Sessions()
+	access = 'fixture.access.token'
+
+	def handler(request):
+		nonlocal access
+		route = request.method, request.url.path
+		if route == ('POST', '/api/user/login'):
+			assert 'authorization' not in request.headers
+			assert 'cookie' not in request.headers
+			return bearer_session(refresh='fixture-refresh-original')
+		if route == ('POST', '/api/user/auth/refresh'):
+			assert request.headers['cookie'] == 'new_api_refresh=fixture-refresh-original'
+			assert request.headers['x-auth-session'] == 'fixture-session'
+			assert request.headers['origin'] == 'https://anyrouter.top'
+			assert 'authorization' not in request.headers
+			access = 'fixture.next.token'
+			return bearer_session(token=access, refresh='fixture-refresh-rotated')
+		assert request.headers['authorization'] == f'Bearer {access}'
+		assert 'new-api-user' not in request.headers
+		assert 'new_api_refresh' not in request.headers.get('cookie', '')
+		if route == ('GET', '/api/user/self'):
+			return user()
+		if route == ('GET', '/api/user/checkin'):
+			return checkin_status(False)
+		assert route == ('POST', '/api/user/checkin') and request.content == b''
+		assert len(store.writes) == 1
+		return httpx.Response(200, json={'success': True, 'data': {'quota_awarded': 750000}})
+
+	runner, _, requests, _, _ = runtime(handler, store)
+	credentials = password(api_user='')
+	result = await runner.execute(credentials)
+	assert result['success'] is True and result['reward'] == 1.5
+	observed = await runner.balance(credentials)
+	assert observed['success'] is True and observed['reason'] == 'balance_refreshed'
+	assert [(r.method, r.url.path) for r in requests] == [
+		('POST', '/api/user/login'),
+		('GET', '/api/user/self'),
+		('GET', '/api/user/checkin'),
+		('POST', '/api/user/checkin'),
+		('GET', '/api/user/self'),
+		('POST', '/api/user/auth/refresh'),
+		('GET', '/api/user/self'),
+	]
+	assert len(store.writes) == 2
+	state = store.writes[-1][2]
+	assert state['auth_session_id'] == 'fixture-session' and state['api_user'] == '42'
+	assert [(c['name'], c['value'], c['path']) for c in state['cookies']] == [
+		('new_api_refresh', 'fixture-refresh-rotated', '/api/user/auth')
+	]
+	for secret in ('fixture.access.token', 'fixture.next.token', 'fixture-refresh-rotated', 'fixture-session'):
+		assert secret not in json.dumps([result, observed])
+	assert 'access_token' not in state
+
+
+async def test_any_imported_refresh_cookie_skips_post_when_already_checked_in():
+	def handler(request):
+		if request.url.path == '/api/user/auth/refresh':
+			assert request.method == 'POST'
+			assert request.headers['cookie'] == 'new_api_refresh=fixture-manual-refresh'
+			assert 'x-auth-session' not in request.headers
+			return bearer_session(refresh='fixture-updated-refresh')
+		assert request.method == 'GET'
+		assert request.headers['authorization'] == 'Bearer fixture.access.token'
+		assert 'cookie' not in request.headers
+		return user() if request.url.path == '/api/user/self' else checkin_status(True)
+
+	runner, store, requests, _, _ = runtime(handler)
+	result = await runner.execute(account(cookies='new_api_refresh=fixture-manual-refresh'))
+	assert result['success'] is True and result['outcome'] == 'already_checked_in'
+	assert len(requests) == 3 and len(store.writes) == 1 and 'reward' not in result
+
+
+@pytest.mark.parametrize(
+	('payload', 'reason'),
+	[
+		(bearer_session(user_id=43), 'account_identity_mismatch'),
+		(bearer_session(token='invalid bearer value'), 'invalid_login_session'),
+		(
+			httpx.Response(200, json={'success': True, 'data': {'flow_token': 'fixture-verification-flow'}}),
+			'login_verification_required',
+		),
+	],
+)
+async def test_any_rejects_invalid_bearer_and_partial_login_before_account_requests(payload, reason):
+	runner, store, requests, _, _ = runtime(lambda request: payload)
+	result = await runner.execute(password())
+	assert result['reason'] == reason and result['outcome'] == 'needs_credentials'
+	assert len(requests) == 1 and requests[0].url.path == '/api/user/login' and not store.writes
+	assert 'fixture-verification-flow' not in json.dumps(result)
+
+
+async def test_any_uncertain_refresh_does_not_relogin_or_repeat_rotation():
+	def handler(request):
+		assert request.url.path == '/api/user/auth/refresh'
+		raise httpx.ReadTimeout('fixture-private-refresh', request=request)
+
+	credentials = password()
+	store = Sessions()
+	binding = account_binding(credentials, CONFIG)
+	state = saved_session()
+	state['cookies'].append(
+		{
+			'name': 'new_api_refresh',
+			'value': 'fixture-original',
+			'domain': 'anyrouter.top',
+			'path': '/api/user/auth',
+			'expires': None,
+		}
+	)
+	store.saved['account-1', binding] = state
+	runner, _, requests, _, _ = runtime(handler, store)
+	result = await runner.execute(credentials)
+	assert result['outcome'] == 'uncertain' and result['reason'] == 'request_result_unknown'
+	assert len(requests) == 1 and not store.writes
+
+
+async def test_any_unknown_status_cannot_send_checkin():
+	steps = iter([bearer_session(), user(), checkin_status('true')])
+	runner, store, requests, _, _ = runtime(lambda request: next(steps))
+	result = await runner.execute(password())
+	assert result['reason'] == 'checkin_status_unavailable' and result['outcome'] == 'failed'
+	assert [(r.method, r.url.path) for r in requests] == [
+		('POST', '/api/user/login'),
+		('GET', '/api/user/self'),
+		('GET', '/api/user/checkin'),
+	]
+	assert not store.writes
+
+
+async def test_any_refresh_keeps_rotated_session_if_account_read_fails():
+	def handler(request):
+		if request.url.path == '/api/user/auth/refresh':
+			return bearer_session(refresh='fixture-updated-refresh')
+		raise httpx.ReadTimeout('fixture-account-read', request=request)
+
+	runner, store, requests, _, _ = runtime(handler)
+	result = await runner.balance(account(cookies='new_api_refresh=fixture-manual-refresh'))
+	assert result['outcome'] == 'failed' and result['reason'] == 'network_error'
+	assert len(store.writes) == 1 and len(requests) == 2
+	assert store.writes[0][2]['cookies'][0]['value'] == 'fixture-updated-refresh'
