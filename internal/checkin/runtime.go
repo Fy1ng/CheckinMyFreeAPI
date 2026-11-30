@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -337,6 +338,12 @@ func (r *Runtime) client(account Document) (*accountClient, error) {
 	transport.DisableKeepAlives = true
 	transport.Protocols = new(http.Protocols)
 	transport.Protocols.SetHTTP1(true)
+	// DefaultTransport.Clone may inherit HTTP/2 ALPN even when this
+	// transport only supports HTTP/1.1. Keep TLS negotiation in sync.
+	if transport.TLSClientConfig == nil {
+		transport.TLSClientConfig = &tls.Config{}
+	}
+	transport.TLSClientConfig.NextProtos = []string{"http/1.1"}
 	transport.DialContext = (&net.Dialer{Timeout: time.Duration(timeout * float64(time.Second)), KeepAlive: -1}).DialContext
 	if proxyURL != "" {
 		u, _ := url.Parse(proxyURL)

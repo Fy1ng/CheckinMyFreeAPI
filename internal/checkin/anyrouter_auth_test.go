@@ -2,10 +2,13 @@ package checkin
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
@@ -185,5 +188,36 @@ func TestAnyBearerPreservesRotatedCookieIfAccountReadFails(t *testing.T) {
 	assertReason(t, result, "failed", "network_error")
 	if sessions.saves != 1 || len(*requests) != 2 {
 		t.Fatal("failed read must not discard the replacement refresh cookie")
+	}
+}
+
+func TestAccountClientNegotiatesHTTP11WithHTTP2CapableServer(t *testing.T) {
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, r.Proto)
+	}))
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	defer server.Close()
+
+	c, err := New(Document{}, nil).client(testAccount())
+	if err != nil {
+		t.Fatal(err)
+	}
+	transport := c.client.Transport.(*http.Transport)
+	if transport.TLSClientConfig == nil {
+		transport.TLSClientConfig = &tls.Config{}
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(server.Certificate())
+	transport.TLSClientConfig.RootCAs = roots
+
+	response, err := c.client.Get(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	body, err := io.ReadAll(response.Body)
+	if err != nil || string(body) != "HTTP/1.1" {
+		t.Fatalf("unexpected HTTP protocol %q (%v)", body, err)
 	}
 }
