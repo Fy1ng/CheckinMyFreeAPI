@@ -647,11 +647,17 @@ class HttpCheckinRuntime:
 		verify_stage = 'read_balance' if read_only else 'verify_identity'
 		token, sid = '', ''
 		if state is not None or using_cookie:
+			has_refresh = self._any_has_refresh(client)
+			saved_sid = state.get('auth_session_id', '') if state is not None else ''
+			if has_refresh:
+				if not isinstance(saved_sid, str) or (saved_sid and not _SESSION_ID.fullmatch(saved_sid)):
+					raise _Failure('failed', 'invalid_saved_session')
+				self._stage('read_status')
+				status = await self._request(client, 'GET', '/api/status')
+				if status.get('success') is not True:
+					raise _Failure('failed', 'site_status_unavailable')
 			try:
-				if self._any_has_refresh(client):
-					saved_sid = state.get('auth_session_id', '') if state is not None else ''
-					if not isinstance(saved_sid, str) or (saved_sid and not _SESSION_ID.fullmatch(saved_sid)):
-						raise _Failure('failed', 'invalid_saved_session')
+				if has_refresh:
 					headers = {'Origin': origin}
 					if saved_sid:
 						headers['X-Auth-Session'] = saved_sid

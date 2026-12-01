@@ -39,6 +39,11 @@ func TestAnyBearerLoginCheckinAndRotateForBalance(t *testing.T) {
 				t.Fatal("login inherited a credential")
 			}
 			return bearerSessionFixture(token, "fixture-session", "fixture-original", 42), nil
+		case "GET /api/status":
+			if req.Header.Get("Authorization") != "" || req.Header.Get("Cookie") != "" {
+				t.Fatal("public status inherited authentication")
+			}
+			return response(200, `{"success":true,"data":{}}`), nil
 		case "POST /api/user/auth/refresh":
 			if req.Header.Get("Cookie") != "new_api_refresh=fixture-original" ||
 				req.Header.Get("Origin") != "https://anyrouter.top" ||
@@ -82,7 +87,7 @@ func TestAnyBearerLoginCheckinAndRotateForBalance(t *testing.T) {
 	for _, req := range *requests {
 		calls = append(calls, req.Method+" "+req.URL.Path)
 	}
-	wantCalls := []string{"POST /api/user/login", "GET /api/user/self", "GET /api/user/checkin", "POST /api/user/checkin", "GET /api/user/self", "POST /api/user/auth/refresh", "GET /api/user/self"}
+	wantCalls := []string{"POST /api/user/login", "GET /api/user/self", "GET /api/user/checkin", "POST /api/user/checkin", "GET /api/user/self", "GET /api/status", "POST /api/user/auth/refresh", "GET /api/user/self"}
 	if !reflect.DeepEqual(calls, wantCalls) || sessions.saves != 2 {
 		t.Fatalf("unexpected requests or saves: %v (%d)", calls, sessions.saves)
 	}
@@ -104,6 +109,9 @@ func TestAnyBearerLoginCheckinAndRotateForBalance(t *testing.T) {
 
 func TestAnyImportedRefreshCookieUsesHistoryWithoutPostingAgain(t *testing.T) {
 	r, sessions, requests := testRuntime(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path == "/api/status" {
+			return response(200, `{"success":true,"data":{}}`), nil
+		}
 		if req.URL.Path == anyRefreshPath {
 			if req.Method != "POST" || req.Header.Get("Cookie") != "new_api_refresh=fixture-import" || req.Header.Get("X-Auth-Session") != "" {
 				t.Fatal("invalid first refresh")
@@ -126,7 +134,7 @@ func TestAnyImportedRefreshCookieUsesHistoryWithoutPostingAgain(t *testing.T) {
 	account["cookies"] = "new_api_refresh=fixture-import"
 	result := runTest(r, account)
 	assertReason(t, result, "already_checked_in", "already_checked_in")
-	if sessions.saves != 1 || len(*requests) != 3 || result["reward"] != nil {
+	if sessions.saves != 1 || len(*requests) != 4 || result["reward"] != nil {
 		t.Fatal("unexpected writes for already checked-in account")
 	}
 }
@@ -177,6 +185,9 @@ func TestAnyBearerUnknownStatusNeverSubmitsCheckin(t *testing.T) {
 
 func TestAnyBearerPreservesRotatedCookieIfAccountReadFails(t *testing.T) {
 	r, sessions, requests := testRuntime(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path == "/api/status" {
+			return response(200, `{"success":true,"data":{}}`), nil
+		}
 		if req.URL.Path == anyRefreshPath {
 			return bearerSessionFixture("fixture.token", "fixture-session", "fixture-rotated", 42), nil
 		}
@@ -186,8 +197,159 @@ func TestAnyBearerPreservesRotatedCookieIfAccountReadFails(t *testing.T) {
 	account["cookies"] = "new_api_refresh=fixture-import"
 	result := r.Balance(context.Background(), account, nil)
 	assertReason(t, result, "failed", "network_error")
-	if sessions.saves != 1 || len(*requests) != 2 {
+	if sessions.saves != 1 || len(*requests) != 3 {
 		t.Fatal("failed read must not discard the replacement refresh cookie")
+	}
+}
+
+func TestAnyRefreshPreparesACWBeforeRotatingSession(t *testing.T) {
+	for _, readOnly := range []bool{false, true} {
+		t.Run(fmt.Sprintf("readOnly=%v", readOnly), func(t *testing.T) {
+			statusAttempts := 0
+			r, sessions, requests := testRuntime(func(req *http.Request) (*http.Response, error) {
+				switch req.Method + " " + req.URL.Path {
+				case "GET /api/status":
+					statusAttempts++
+					if req.Header.Get("Authorization") != "" || strings.Contains(req.Header.Get("Cookie"), anyRefreshCookie) {
+						t.Fatal("public status included account credentials")
+					}
+					if statusAttempts == 1 {
+						return response(200, acwFixture(t), "Content-Type", "text/html", "Set-Cookie", "cdn_sec_tc=synthetic-seed; Path=/; Secure; HttpOnly"), nil
+					}
+					return response(200, `{"success":true,"data":{}}`), nil
+				case "POST /api/user/auth/refresh":
+					cookie := req.Header.Get("Cookie")
+					if statusAttempts != 2 || !strings.Contains(cookie, "new_api_refresh=fixture-original") ||
+						!strings.Contains(cookie, "cdn_sec_tc=synthetic-seed") ||
+						!strings.Contains(cookie, "acw_sc__v2=699dbedad126579b6bc0ebb91eaae8d7af3548b5") {
+						t.Fatal("refresh did not reuse the completed ACW context")
+					}
+					return bearerSessionFixture("fixture.token", "fixture-session", "fixture-rotated", 42), nil
+				case "GET /api/user/self":
+					assertBearerRequest(t, req, "fixture.token")
+					return user(""), nil
+				case "GET /api/user/checkin":
+					assertBearerRequest(t, req, "fixture.token")
+					return response(200, `{"success":true,"data":{"enabled":true,"stats":{"checked_in_today":true}}}`), nil
+				default:
+					t.Fatalf("unexpected request %s %s", req.Method, req.URL.Path)
+					return nil, nil
+				}
+			})
+			account := testAccount()
+			account["cookies"] = "new_api_refresh=fixture-original"
+			var result Document
+			want := []string{"GET /api/status", "GET /api/status", "POST /api/user/auth/refresh", "GET /api/user/self"}
+			if readOnly {
+				result = r.Balance(context.Background(), account, nil)
+				assertReason(t, result, "success", "balance_refreshed")
+			} else {
+				result = runTest(r, account)
+				assertReason(t, result, "already_checked_in", "already_checked_in")
+				want = append(want, "GET /api/user/checkin")
+			}
+			var calls []string
+			for _, req := range *requests {
+				calls = append(calls, req.Method+" "+req.URL.Path)
+			}
+			if !reflect.DeepEqual(calls, want) || sessions.saves != 1 {
+				t.Fatalf("unexpected refresh requests: %v", calls)
+			}
+			state := sessions.data["a"+AccountBinding(account, r.Config)]
+			cookies := map[string]string{}
+			for _, cookie := range state["cookies"].([]map[string]any) {
+				cookies[text(cookie["name"])] = text(cookie["value"])
+			}
+			if cookies[anyRefreshCookie] != "fixture-rotated" || cookies["cdn_sec_tc"] != "synthetic-seed" ||
+				cookies["acw_sc__v2"] != "699dbedad126579b6bc0ebb91eaae8d7af3548b5" {
+				t.Fatal("verified rotated session did not retain its ACW cookies")
+			}
+			encoded, _ := json.Marshal(result)
+			for _, secret := range []string{"fixture-original", "fixture-rotated", "699dbedad126579b6bc0ebb91eaae8d7af3548b5"} {
+				if strings.Contains(string(encoded), secret) {
+					t.Fatal("private cookie leaked into progress")
+				}
+			}
+		})
+	}
+}
+
+func TestAnyFailedRefreshPreparationNeverPostsOrLogsIn(t *testing.T) {
+	for _, scenario := range []struct {
+		mode, outcome, reason string
+		attempts              int
+	}{
+		{"challenge-limit", "blocked", "acw_challenge_limit", 3},
+		{"missing-context", "blocked", "acw_cookie_context_missing", 1},
+		{"status-rejected", "failed", "site_status_unavailable", 1},
+		{"unauthorized", "needs_credentials", "credentials_rejected", 1},
+		{"rate-limited", "rate_limited", "rate_limited", 1},
+		{"service-error", "failed", "service_unavailable", 1},
+		{"status-timeout", "failed", "network_error", 1},
+	} {
+		t.Run(scenario.mode, func(t *testing.T) {
+			r, sessions, requests := testRuntime(func(req *http.Request) (*http.Response, error) {
+				if req.Method != http.MethodGet || req.URL.Path != "/api/status" {
+					t.Fatal("failed preflight triggered an account request")
+				}
+				switch scenario.mode {
+				case "status-rejected":
+					return response(200, `{"success":false}`), nil
+				case "unauthorized":
+					return response(401, `{"success":false}`), nil
+				case "rate-limited":
+					return response(429, `{"success":false}`), nil
+				case "service-error":
+					return response(503, `{"success":false}`), nil
+				case "status-timeout":
+					return nil, context.DeadlineExceeded
+				case "missing-context":
+					return response(200, acwFixture(t), "Content-Type", "text/html"), nil
+				default:
+					return response(200, acwFixture(t), "Content-Type", "text/html", "Set-Cookie", "seed=synthetic; Path=/; Secure"), nil
+				}
+			})
+			account := testPassword()
+			sessions.data["a"+AccountBinding(account, r.Config)] = Document{
+				"api_user": "42",
+				"cookies":  []Document{{"name": anyRefreshCookie, "value": "fixture-original", "domain": "anyrouter.top", "path": anyCookiePath, "expires": nil}},
+			}
+			result := runTest(r, account)
+			assertReason(t, result, scenario.outcome, scenario.reason)
+			if len(*requests) != scenario.attempts || sessions.saves != 0 {
+				t.Fatal("failed preflight made unexpected requests or saved a session")
+			}
+		})
+	}
+}
+
+func TestAnyRefreshUnknownResultIsNeverRepeatedAfterPreparation(t *testing.T) {
+	for _, acw := range []bool{false, true} {
+		t.Run(fmt.Sprintf("acw=%v", acw), func(t *testing.T) {
+			r, sessions, requests := testRuntime(func(req *http.Request) (*http.Response, error) {
+				if req.Method == http.MethodGet && req.URL.Path == "/api/status" {
+					return response(200, `{"success":true,"data":{}}`), nil
+				}
+				if req.Method != http.MethodPost || req.URL.Path != anyRefreshPath {
+					t.Fatal("unexpected request after preparing session refresh")
+				}
+				if acw {
+					return response(200, acwFixture(t), "Content-Type", "text/html"), nil
+				}
+				return nil, context.DeadlineExceeded
+			})
+			account := testAccount()
+			account["cookies"] = "new_api_refresh=fixture-original"
+			result := r.Balance(context.Background(), account, nil)
+			want := "request_result_unknown"
+			if acw {
+				want = "acw_challenge_requires_confirmation"
+			}
+			assertReason(t, result, "uncertain", want)
+			if len(*requests) != 2 || sessions.saves != 0 {
+				t.Fatal("uncertain refresh was retried")
+			}
+		})
 	}
 }
 

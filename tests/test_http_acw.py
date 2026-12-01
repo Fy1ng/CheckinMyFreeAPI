@@ -5,9 +5,9 @@ from pathlib import Path
 
 import httpx
 import pytest
-from test_http_checkin import COOKIE, account, agent, password, runtime, user
+from test_http_checkin import COOKIE, account, agent, bearer_session, checkin_status, password, runtime, user
 
-from utils.http_checkin import _Failure
+from utils.http_checkin import _Failure, account_binding
 
 ACW_HTML = (Path(__file__).parent / 'fixtures' / 'anyrouter_acw_challenge.html').read_text(encoding='utf-8')
 ACW_VALUE = '699dbedad126579b6bc0ebb91eaae8d7af3548b5'
@@ -81,6 +81,114 @@ async def test_public_status_preserves_acw_limits_and_request_boundaries(mode, r
 		)
 	assert error.value.reason == reason and error.value.outcome == outcome
 	assert len(requests) == attempts and clients[0].is_closed and not store.loads and not store.writes
+
+
+@pytest.mark.parametrize('read_only', [False, True])
+async def test_refresh_prepares_acw_in_same_client_before_rotating_session(read_only):
+	status_attempts = 0
+
+	def handler(request):
+		nonlocal status_attempts
+		assert request.url.host == 'anyrouter.top'
+		if request.url.path == '/api/status':
+			status_attempts += 1
+			assert request.method == 'GET'
+			assert 'authorization' not in request.headers
+			assert 'new_api_refresh' not in request.headers.get('cookie', '')
+			if status_attempts == 1:
+				return acw_response()
+			assert f'acw_sc__v2={ACW_VALUE}' in request.headers['cookie']
+			return httpx.Response(200, json={'success': True, 'data': {}})
+		if request.url.path == '/api/user/auth/refresh':
+			assert request.method == 'POST' and status_attempts == 2
+			assert 'authorization' not in request.headers
+			assert 'new_api_refresh=fixture-refresh-original' in request.headers['cookie']
+			assert f'acw_sc__v2={ACW_VALUE}' in request.headers['cookie']
+			assert 'cdn_sec_tc=synthetic-waf-seed' in request.headers['cookie']
+			return bearer_session(refresh='fixture-refresh-rotated')
+		assert request.method == 'GET'
+		assert request.headers['authorization'] == 'Bearer fixture.access.token'
+		assert 'new_api_refresh' not in request.headers.get('cookie', '')
+		if request.url.path == '/api/user/self':
+			return user()
+		assert request.url.path == '/api/user/checkin' and not read_only
+		return checkin_status(True)
+
+	runner, store, requests, _, _ = runtime(handler)
+	credentials = account(cookies='new_api_refresh=fixture-refresh-original')
+	result = await (runner.balance(credentials) if read_only else runner.execute(credentials))
+	assert result['success'] is True
+	assert result['reason'] == ('balance_refreshed' if read_only else 'already_checked_in')
+	assert [(r.method, r.url.path) for r in requests] == [
+		('GET', '/api/status'),
+		('GET', '/api/status'),
+		('POST', '/api/user/auth/refresh'),
+		('GET', '/api/user/self'),
+	] + ([] if read_only else [('GET', '/api/user/checkin')])
+	assert len(store.writes) == 1
+	assert {c['name']: c['value'] for c in store.writes[0][2]['cookies']} == {
+		'new_api_refresh': 'fixture-refresh-rotated',
+		'cdn_sec_tc': 'synthetic-waf-seed',
+		'acw_sc__v2': ACW_VALUE,
+	}
+	for secret in (ACW_VALUE, 'fixture-refresh-original', 'fixture-refresh-rotated'):
+		assert secret not in json.dumps(result)
+
+
+@pytest.mark.parametrize(
+	'mode,outcome,reason,attempts',
+	[
+		('challenge-limit', 'blocked', 'acw_challenge_limit', 3),
+		('missing-context', 'blocked', 'acw_cookie_context_missing', 1),
+		('status-rejected', 'failed', 'site_status_unavailable', 1),
+		('unauthorized', 'needs_credentials', 'credentials_rejected', 1),
+		('rate-limited', 'rate_limited', 'rate_limited', 1),
+		('service-error', 'failed', 'service_unavailable', 1),
+		('status-timeout', 'failed', 'network_error', 1),
+	],
+)
+async def test_failed_refresh_preparation_never_posts_or_logs_in(mode, outcome, reason, attempts):
+	def handler(request):
+		assert request.method == 'GET' and request.url.path == '/api/status'
+		if mode == 'status-timeout':
+			raise httpx.ReadTimeout('fixture-status-timeout', request=request)
+		if mode == 'status-rejected':
+			return httpx.Response(200, json={'success': False})
+		if mode in {'unauthorized', 'rate-limited', 'service-error'}:
+			code = {'unauthorized': 401, 'rate-limited': 429, 'service-error': 503}[mode]
+			return httpx.Response(code, json={'success': False})
+		return acw_response(seed=mode != 'missing-context')
+
+	runner, store, requests, _, _ = runtime(handler)
+	credentials = password()
+	store.saved[credentials['id'], account_binding(credentials, runner.config)] = {
+		'api_user': '42',
+		'cookies': [
+			{
+				'name': 'new_api_refresh',
+				'value': 'fixture-refresh-original',
+				'domain': 'anyrouter.top',
+				'path': '/api/user/auth',
+				'expires': None,
+			}
+		],
+	}
+	result = await runner.execute(credentials)
+	assert result['outcome'] == outcome and result['reason'] == reason
+	assert len(requests) == attempts and not store.writes
+
+
+async def test_acw_on_refresh_after_preparation_still_stops_without_rotation_retry():
+	def handler(request):
+		if request.url.path == '/api/status':
+			return httpx.Response(200, json={'success': True, 'data': {}})
+		assert request.method == 'POST' and request.url.path == '/api/user/auth/refresh'
+		return acw_response()
+
+	runner, store, requests, _, _ = runtime(handler)
+	result = await runner.balance(account(cookies='new_api_refresh=fixture-refresh-original'))
+	assert result['outcome'] == 'uncertain' and result['reason'] == 'acw_challenge_requires_confirmation'
+	assert len(requests) == 2 and not store.writes
 
 
 async def test_password_login_negotiates_acw_and_persists_cookies_for_next_execution():

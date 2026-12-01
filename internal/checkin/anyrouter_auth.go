@@ -150,6 +150,14 @@ func (r *Runtime) anyAuthenticatedUser(ctx context.Context, c *accountClient, ac
 				}
 				c.authSessionID = s
 			}
+			r.stage("read_status")
+			status, statusErr := r.request(ctx, c, http.MethodGet, "/api/status", nil, "")
+			if statusErr != nil {
+				return nil, statusErr
+			}
+			if status["success"] != true {
+				return nil, fail("failed", "site_status_unavailable")
+			}
 			userID, err = r.refreshAnySession(ctx, c, account, existingID)
 		} else if readOnly && len(c.jar.Cookies(c.origin.ResolveReference(&url.URL{Path: anySelfPath}))) == 0 {
 			return nil, fail("needs_credentials", "balance_session_required")

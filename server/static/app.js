@@ -352,6 +352,7 @@
       rate_limited: '站点限制请求频率, 请按提示等待后手动重试',
       response_redirected: '接口返回跳转, 可能需要重新登录或人工验证',
       service_unavailable: '站点服务暂时不可用, 请稍后重试',
+      site_status_unavailable: '站点状态查询失败, 本次未刷新登录会话',
       interactive_verification_required: '站点要求验证. 请在本机处理或更新 Cookie, 本机通过验证不保证服务器可访问',
       acw_challenge_unsupported: '站点返回无法识别的 acw 验证格式, 已停止请求. 请在本机处理后更新完整 Cookie',
       acw_cookie_context_missing: '访问验证缺少可用 Cookie 上下文, 已停止请求. 请更新完整 Cookie',
@@ -440,7 +441,7 @@
   }
 
   function stageLabel(stage) {
-    return ({ prepare: '准备账号', load_session: '读取会话', refresh_session: '刷新登录会话', password_login: '账号密码登录', acw_verification: '处理 acw 访问验证', verify_identity: '核验账号', read_checkin_status: '查询签到状态', checkin: '发送签到请求', verify_result: '核验签到结果', read_balance: '查询余额', balance: '查询余额', save_balance: '保存余额', save_session: '保存会话', finished: '账号处理结束', notify: '发送通知' })[stage] || stage || '等待执行';
+    return ({ prepare: '准备账号', load_session: '读取会话', read_status: '查询站点状态', refresh_session: '刷新登录会话', password_login: '账号密码登录', acw_verification: '处理 acw 访问验证', verify_identity: '核验账号', read_checkin_status: '查询签到状态', checkin: '发送签到请求', verify_result: '核验签到结果', read_balance: '查询余额', balance: '查询余额', save_balance: '保存余额', save_session: '保存会话', finished: '账号处理结束', notify: '发送通知' })[stage] || stage || '等待执行';
   }
 
   function requestDetail(item) {
