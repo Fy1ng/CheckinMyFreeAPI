@@ -290,7 +290,7 @@ class HttpCheckinRuntime:
 		allowed = (
 			client.base_url == httpx.URL(ORIGINS['anyrouter'])
 			and not side_effect
-			and ((method == 'GET' and path == '/api/user/self') or login)
+			and ((method == 'GET' and path in {'/api/user/self', '/api/status'}) or login)
 		)
 		for attempt in range(1, _ACW_MAX_REQUESTS + 1):
 			try:

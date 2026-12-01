@@ -7,6 +7,8 @@ import httpx
 import pytest
 from test_http_checkin import COOKIE, account, agent, password, runtime, user
 
+from utils.http_checkin import _Failure
+
 ACW_HTML = (Path(__file__).parent / 'fixtures' / 'anyrouter_acw_challenge.html').read_text(encoding='utf-8')
 ACW_VALUE = '699dbedad126579b6bc0ebb91eaae8d7af3548b5'
 
@@ -16,6 +18,69 @@ def acw_response(*, seed=True, **headers):
 	if seed:
 		response_headers['Set-Cookie'] = 'cdn_sec_tc=synthetic-waf-seed; Path=/; Secure; HttpOnly'
 	return httpx.Response(200, text=ACW_HTML, headers=response_headers)
+
+
+async def request_public_status(runner, *, origin='https://anyrouter.top', method='GET', side_effect=False):
+	runner._steps, runner._current, runner._on_progress = [], {}, None
+	runner._stage('read_status')
+	async with runner.client_factory(base_url=origin, proxy=None, follow_redirects=False) as client:
+		return await runner._request(client, method, '/api/status', side_effect=side_effect)
+
+
+async def test_public_status_negotiates_acw_without_login_or_account_credentials():
+	def handler(request):
+		assert request.method == 'GET' and request.url == 'https://anyrouter.top/api/status'
+		assert 'authorization' not in request.headers and 'new-api-user' not in request.headers
+		if len(requests) == 1:
+			assert 'cookie' not in request.headers
+			return acw_response()
+		assert f'acw_sc__v2={ACW_VALUE}' in request.headers['cookie']
+		assert 'cdn_sec_tc=synthetic-waf-seed' in request.headers['cookie']
+		return httpx.Response(200, json={'success': True, 'data': {'turnstile_check': False}})
+
+	runner, store, requests, _, clients = runtime(handler)
+	payload = await request_public_status(runner)
+	assert payload == {'success': True, 'data': {'turnstile_check': False}}
+	assert len(requests) == 2 and clients[0].is_closed and not store.loads and not store.writes
+	assert [step['stage'] for step in runner._steps] == ['read_status', 'acw_verification', 'read_status']
+	assert [step['state'] for step in runner._steps[:2]] == ['verification_required', 'completed']
+	assert runner._current['request_attempt'] == 2
+	assert ACW_VALUE not in json.dumps(runner._steps)
+
+
+@pytest.mark.parametrize(
+	'mode,reason,outcome,attempts',
+	[
+		('limit', 'acw_challenge_limit', 'blocked', 3),
+		('no-cookie-context', 'acw_cookie_context_missing', 'blocked', 1),
+		('unknown-template', 'acw_challenge_unsupported', 'blocked', 1),
+		('cloudflare', 'interactive_verification_required', 'blocked', 1),
+		('rate-limit', 'rate_limited', 'rate_limited', 1),
+		('other-origin', 'acw_challenge_unsupported', 'blocked', 1),
+		('post', 'acw_challenge_requires_confirmation', 'uncertain', 1),
+		('side-effect', 'acw_challenge_requires_confirmation', 'uncertain', 1),
+	],
+)
+async def test_public_status_preserves_acw_limits_and_request_boundaries(mode, reason, outcome, attempts):
+	def handler(request):
+		if mode == 'cloudflare':
+			return acw_response(**{'cf-mitigated': 'challenge'})
+		if mode == 'rate-limit':
+			return httpx.Response(429, text=ACW_HTML, headers={'Content-Type': 'text/html'})
+		if mode == 'unknown-template':
+			return httpx.Response(200, text=ACW_HTML.replace('function a0i()', 'function unknown()'))
+		return acw_response(seed=mode != 'no-cookie-context')
+
+	runner, store, requests, _, clients = runtime(handler)
+	with pytest.raises(_Failure) as error:
+		await request_public_status(
+			runner,
+			origin='https://agentrouter.org' if mode == 'other-origin' else 'https://anyrouter.top',
+			method='POST' if mode == 'post' else 'GET',
+			side_effect=mode == 'side-effect',
+		)
+	assert error.value.reason == reason and error.value.outcome == outcome
+	assert len(requests) == attempts and clients[0].is_closed and not store.loads and not store.writes
 
 
 async def test_password_login_negotiates_acw_and_persists_cookies_for_next_execution():

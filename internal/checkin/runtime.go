@@ -435,7 +435,7 @@ func ResolveProxy(account, config map[string]any) (string, error) {
 
 func (r *Runtime) request(ctx context.Context, c *accountClient, method, path string, body Document, userID string) (Document, error) {
 	stage := text(r.current["stage"])
-	allowed := c.provider == "anyrouter" && ((method == "GET" && path == "/api/user/self") || (method == "POST" && path == "/api/user/login"))
+	allowed := c.provider == "anyrouter" && ((method == "GET" && (path == "/api/user/self" || path == "/api/status")) || (method == "POST" && path == "/api/user/login"))
 	for attempt := 1; attempt <= 3; attempt++ {
 		payload, challenge, err := r.requestOnce(ctx, c, method, path, body, userID)
 		if challenge == "" {
